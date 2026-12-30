@@ -1,0 +1,500 @@
+services:
+
+  # ==================== Databases ====================
+
+  catalog-postgres:
+    image: postgres:16-alpine
+    container_name: e-commerce-catalog-postgres
+    environment:
+      POSTGRES_DB: catalog
+      POSTGRES_USER: catalog
+      POSTGRES_PASSWORD: catalog-secure-pw
+    ports:
+      - "15433:5432"
+    volumes:
+      - catalog-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U catalog -d catalog"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - e-commerce-net
+
+  order-postgres:
+    image: postgres:16-alpine
+    container_name: e-commerce-order-postgres
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_USER: orders
+      POSTGRES_PASSWORD: orders-secure-pw
+    ports:
+      - "5434:5432"
+    volumes:
+      - order-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orders -d orders"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - e-commerce-net
+
+  # ==================== Messaging & Cache ====================
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: e-commerce-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - e-commerce-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: e-commerce-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - e-commerce-net
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
+    container_name: e-commerce-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - e-commerce-net
+
+  # ==================== Secrets (Vault) ====================
+
+  vault:
+    image: hashicorp/vault:1.15
+    container_name: e-commerce-vault
+    ports:
+      - "8200:8200"
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: "dev-token"
+      VAULT_ADDR: "http://0.0.0.0:8200"
+    cap_add:
+      - IPC_LOCK
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - e-commerce-net
+
+  vault-init:
+    image: hashicorp/vault:1.15
+    container_name: e-commerce-vault-init
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: "http://vault:8200"
+      VAULT_TOKEN: "dev-token"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        vault kv put secret/application app.jwt.secret="super-secret-key-that-is-at-least-32-characters-long"
+        vault kv put secret/catalog-service \
+          catalog.datasource.username="catalog" \
+          catalog.datasource.password="catalog-secure-pw"
+        vault kv put secret/order-service \
+          order.datasource.username="orders" \
+          order.datasource.password="orders-secure-pw"
+        vault kv put secret/auth-service \
+          spring.datasource.password="auth-secure-pw"
+        echo "Vault initialized!"
+    networks:
+      - e-commerce-net
+
+  # ==================== Spring Cloud Infrastructure ====================
+
+  discovery-server:
+    build:
+      context: .
+      dockerfile: services/discovery-server/Dockerfile
+    container_name: e-commerce-discovery-server
+    ports:
+      - "8761:8761"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8761/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  config-server:
+    build:
+      context: .
+      dockerfile: services/config-server/Dockerfile
+    container_name: e-commerce-config-server
+    depends_on:
+      discovery-server:
+        condition: service_healthy
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+    ports:
+      - "8888:8888"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8888/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    container_name: e-commerce-api-gateway
+    depends_on:
+      discovery-server:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+      catalog-service:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+      AUTH_SERVICE_URI: http://auth-service:8081
+      CATALOG_SERVICE_URI: http://catalog-service:8082
+      ORDER_SERVICE_URI: http://order-service:8083
+      NOTIFICATION_SERVICE_URI: http://notification-service:8084
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://tempo:4318/v1/traces
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  # ==================== Application Services ====================
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth-service/Dockerfile
+    container_name: e-commerce-auth-service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      discovery-server:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+      SPRING_RABBITMQ_HOST: rabbitmq
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://tempo:4318/v1/traces
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  catalog-service:
+    build:
+      context: .
+      dockerfile: services/catalog-service/Dockerfile
+    container_name: e-commerce-catalog-service
+    depends_on:
+      catalog-postgres:
+        condition: service_healthy
+      discovery-server:
+        condition: service_healthy
+      mcp-recommendation-server:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+      MCP_RECOMMENDATION_URL: http://mcp-recommendation-server:8090/mcp/tools/call
+      CATALOG_DATASOURCE_URL: jdbc:postgresql://catalog-postgres:5432/catalog
+      CATALOG_DATASOURCE_USERNAME: catalog
+      CATALOG_DATASOURCE_DRIVER: org.postgresql.Driver
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_ELASTICSEARCH_URIS: http://elasticsearch:9200
+      SPRING_RABBITMQ_HOST: rabbitmq
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://tempo:4318/v1/traces
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8082/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  order-service:
+    build:
+      context: .
+      dockerfile: services/order-service/Dockerfile
+    container_name: e-commerce-order-service
+    depends_on:
+      order-postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      discovery-server:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+      SPRING_RABBITMQ_HOST: rabbitmq
+      ORDER_DATASOURCE_URL: jdbc:postgresql://order-postgres:5432/orders
+      ORDER_DATASOURCE_USERNAME: orders
+      ORDER_DATASOURCE_DRIVER: org.postgresql.Driver
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://tempo:4318/v1/traces
+    ports:
+      - "8083:8083"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8083/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: services/notification-service/Dockerfile
+    container_name: e-commerce-notification-service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      discovery-server:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+      SPRING_RABBITMQ_HOST: rabbitmq
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://tempo:4318/v1/traces
+    ports:
+      - "8084:8084"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8084/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  bff-service:
+    build:
+      context: .
+      dockerfile: services/bff-service/Dockerfile
+    container_name: e-commerce-bff-service
+    depends_on:
+      discovery-server:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-server:8761/eureka
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://tempo:4318/v1/traces
+    ports:
+      - "8085:8085"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8085/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - e-commerce-net
+
+  # ==================== MCP & Frontend ====================
+
+  mcp-recommendation-server:
+    build:
+      context: .
+      dockerfile: services/mcp-recommendation-server/Dockerfile
+    container_name: e-commerce-mcp-recommendation-server
+    ports:
+      - "8090:8090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8090/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - e-commerce-net
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:8080
+    container_name: e-commerce-frontend
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "15174:80"
+    networks:
+      - e-commerce-net
+
+  # ==================== Observability ====================
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: e-commerce-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-remote-write-receiver
+      - --enable-feature=exemplar-storage
+    volumes:
+      - ./infra-layer/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - e-commerce-net
+
+  loki:
+    image: grafana/loki:3.1.0
+    container_name: e-commerce-loki
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./infra-layer/observability/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - e-commerce-net
+
+  tempo:
+    image: grafana/tempo:2.5.0
+    container_name: e-commerce-tempo
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./infra-layer/observability/tempo/tempo-config.yml:/etc/tempo.yaml:ro
+      - tempo-data:/tmp/tempo
+    ports:
+      - "3200:3200"
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3200/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - e-commerce-net
+
+  promtail:
+    image: grafana/promtail:3.1.0
+    container_name: e-commerce-promtail
+    command: -config.file=/etc/promtail/promtail-config.yml
+    volumes:
+      - ./infra-layer/observability/promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    networks:
+      - e-commerce-net
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: e-commerce-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./infra-layer/observability/grafana/provisioning/datasource:/etc/grafana/provisioning/datasources:ro
+      - ./infra-layer/observability/grafana/provisioning/dashboard:/etc/grafana/provisioning/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - e-commerce-net
+
+volumes:
+  catalog-postgres-data:
+  order-postgres-data:
+  prometheus-data:
+  loki-data:
+  tempo-data:
+  grafana-data:
+
+networks:
+  e-commerce-net:
+    driver: bridge
