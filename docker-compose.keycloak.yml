@@ -2,7 +2,7 @@ services:
 
   keycloak-postgres:
     image: postgres:16-alpine
-    container_name: e-commerce-postgres
+    container_name: e-commerce-keycloak-postgres
     environment:
       POSTGRES_DB: ${KEYCLOAK_DB_NAME:-keycloak}
       POSTGRES_USER: ${KEYCLOAK_DB_USERNAME:-keycloak}
@@ -16,6 +16,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - e-commerce-net
 
   keycloak:
     image: quay.io/keycloak/keycloak:25.0
@@ -38,17 +40,21 @@ services:
     depends_on:
       keycloak-postgres:
         condition: service_healthy
+    networks:
+      - e-commerce-net
 
   api-gateway:
     environment:
-      SPRING_PROFILES_ACTIVE: keycloak
-      KEYCLOAK_ISSUER_URI: http://localhost:8180/realms/e-commerce
+      KEYCLOAK_ISSUER_URI: http://keycloak:8080/realms/e-commerce
       KEYCLOAK_JWK_SET_URI: http://keycloak:8080/realms/e-commerce/protocol/openid-connect/certs
     depends_on:
       - keycloak
-
-
+    networks:
+      - e-commerce-net
 
 volumes:
   keycloak-postgres-data:
-  app-db-data:
+
+networks:
+  e-commerce-net:
+    external: true
