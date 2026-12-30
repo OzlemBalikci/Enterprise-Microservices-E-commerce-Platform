@@ -14,6 +14,10 @@
     <artifactId>config-server</artifactId>
     <name>Config Server</name>
 
+    <properties>
+        <container.port>8888</container.port>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>org.springframework.cloud</groupId>
