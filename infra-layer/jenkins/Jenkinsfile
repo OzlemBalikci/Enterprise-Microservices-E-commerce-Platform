@@ -1,0 +1,240 @@
+pipeline {
+    agent any
+
+    tools {
+        jdk 'jdk21'
+        maven 'maven3'
+        nodejs 'node22'
+    }
+
+    environment {
+        DOCKER_REGISTRY = credentials('docker-registry-url')
+        DOCKER_CREDENTIALS = credentials('docker-registry-credentials')
+        MAIL_RECIPIENTS = credentials('notification-email')
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timestamps()
+        timeout(time: 45, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Detect Changes') {
+            steps {
+                script {
+                    def changes = bat(script: 'git diff --name-only HEAD~1', returnStdout: true).trim()
+                    env.BACKEND_CHANGED = changes.contains('services/') || changes.contains('pom.xml') ? 'true' : 'false'
+                    env.FRONTEND_CHANGED = changes.contains('frontend/') ? 'true' : 'false'
+                    env.MCP_CHANGED = changes.contains('services/mcp-recommendation-server/') ? 'true' : 'false'
+                    echo "Backend: ${env.BACKEND_CHANGED}, Frontend: ${env.FRONTEND_CHANGED}, MCP: ${env.MCP_CHANGED}"
+                }
+            }
+        }
+
+        stage('Parallel Build & Test') {
+            parallel {
+
+                stage('Backend') {
+                    when { expression { env.BACKEND_CHANGED == 'true' } }
+                    stages {
+                        stage('Backend Compile') {
+                            steps {
+                                bat 'mvnw.cmd clean compile -DskipTests'
+                            }
+                        }
+                        stage('Backend Lint (Spotless)') {
+                            steps {
+                                bat 'mvnw.cmd spotless:check'
+                            }
+                        }
+                        stage('Backend Unit Tests') {
+                            steps {
+                                bat 'mvnw.cmd test'
+                            }
+                            post {
+                                always {
+                                    junit '**/target/surefire-reports/*.xml'
+                                    jacoco(
+                                        execPattern: '**/target/jacoco.exec',
+                                        classPattern: '**/target/classes',
+                                        sourcePattern: '**/src/main/java'
+                                    )
+                                }
+                            }
+                        }
+                        stage('Backend Package') {
+                            steps {
+                                bat 'mvnw.cmd package -DskipTests'
+                            }
+                        }
+                    }
+                }
+
+                stage('Frontend') {
+                    when { expression { env.FRONTEND_CHANGED == 'true' } }
+                    stages {
+                        stage('Frontend Install') {
+                            steps {
+                                dir('frontend') {
+                                    bat 'npm ci'
+                                }
+                            }
+                        }
+                        stage('Frontend Build') {
+                            steps {
+                                dir('frontend') {
+                                    bat 'npm run build'
+                                }
+                            }
+                        }
+                        stage('Frontend Unit Tests (Vitest)') {
+                            steps {
+                                dir('frontend') {
+                                    bat 'npm run test:unit'
+                                }
+                            }
+                        }
+                        stage('Frontend Contract Tests (Pact)') {
+                            steps {
+                                dir('frontend') {
+                                    bat 'npm run test:contract'
+                                }
+                            }
+                        }
+                        stage('Frontend E2E Tests (Playwright)') {
+                            steps {
+                                dir('frontend') {
+                                    bat 'npx playwright install --with-deps chromium'
+                                    bat 'npm run test:e2e:mock'
+                                }
+                            }
+                            post {
+                                always {
+                                    archiveArtifacts artifacts: 'frontend/playwright-report/**', allowEmptyArchive: true
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('MCP Recommendation') {
+                    when { expression { env.MCP_CHANGED == 'true' } }
+                    steps {
+                        dir('services/mcp-recommendation-server') {
+                            bat 'npm ci'
+                            bat 'npm test'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Docker Compose Validate') {
+            steps {
+                bat 'docker compose config'
+            }
+        }
+
+        stage('Docker Build & Push') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression { env.BACKEND_CHANGED == 'true' || env.FRONTEND_CHANGED == 'true' || env.MCP_CHANGED == 'true' }
+                }
+            }
+            parallel {
+                stage('Backend Images (Jib)') {
+                    when { expression { env.BACKEND_CHANGED == 'true' } }
+                    steps {
+                        bat """mvnw.cmd jib:build ^
+                            -Djib.to.image=${DOCKER_REGISTRY}/ecommerce ^
+                            -Djib.to.auth.username=${DOCKER_CREDENTIALS_USR} ^
+                            -Djib.to.auth.password=${DOCKER_CREDENTIALS_PSW} ^
+                            -pl services/discovery-server,services/config-server,services/api-gateway,services/auth-service,services/catalog-service,services/order-service,services/notification-service,services/bff-service"""
+                    }
+                }
+                stage('Frontend Image') {
+                    when { expression { env.FRONTEND_CHANGED == 'true' } }
+                    steps {
+                        dir('frontend') {
+                            bat "docker build -t ${DOCKER_REGISTRY}/ecommerce-frontend:${BUILD_NUMBER} -t ${DOCKER_REGISTRY}/ecommerce-frontend:latest ."
+                            bat "docker push ${DOCKER_REGISTRY}/ecommerce-frontend:${BUILD_NUMBER}"
+                            bat "docker push ${DOCKER_REGISTRY}/ecommerce-frontend:latest"
+                        }
+                    }
+                }
+                stage('MCP Image') {
+                    when { expression { env.MCP_CHANGED == 'true' } }
+                    steps {
+                        dir('services/mcp-recommendation-server') {
+                            bat "docker build -t ${DOCKER_REGISTRY}/ecommerce-mcp-recommendation:${BUILD_NUMBER} -t ${DOCKER_REGISTRY}/ecommerce-mcp-recommendation:latest ."
+                            bat "docker push ${DOCKER_REGISTRY}/ecommerce-mcp-recommendation:${BUILD_NUMBER}"
+                            bat "docker push ${DOCKER_REGISTRY}/ecommerce-mcp-recommendation:latest"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Dev') {
+            when { branch 'develop' }
+            steps {
+                echo 'Deploying to development environment...'
+            }
+        }
+
+        stage('Deploy to Staging') {
+            when { branch 'main' }
+            steps {
+                echo 'Deploying to staging environment...'
+            }
+        }
+    }
+
+    post {
+        success {
+            emailext(
+                subject: "SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: """
+                    <h2>Build Successful</h2>
+                    <p><b>Job:</b> ${env.JOB_NAME}</p>
+                    <p><b>Build:</b> #${env.BUILD_NUMBER}</p>
+                    <p><b>Branch:</b> ${env.BRANCH_NAME}</p>
+                    <p><b>Duration:</b> ${currentBuild.durationString}</p>
+                    <p><b>Changes:</b> Backend=${env.BACKEND_CHANGED}, Frontend=${env.FRONTEND_CHANGED}, MCP=${env.MCP_CHANGED}</p>
+                    <p><a href="${env.BUILD_URL}">View Build</a></p>
+                """,
+                to: "${MAIL_RECIPIENTS}",
+                mimeType: 'text/html'
+            )
+        }
+        failure {
+            emailext(
+                subject: "FAILURE: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: """
+                    <h2>Build Failed</h2>
+                    <p><b>Job:</b> ${env.JOB_NAME}</p>
+                    <p><b>Build:</b> #${env.BUILD_NUMBER}</p>
+                    <p><b>Branch:</b> ${env.BRANCH_NAME}</p>
+                    <p><b>Duration:</b> ${currentBuild.durationString}</p>
+                    <p><b>Changes:</b> Backend=${env.BACKEND_CHANGED}, Frontend=${env.FRONTEND_CHANGED}, MCP=${env.MCP_CHANGED}</p>
+                    <p><a href="${env.BUILD_URL}console">View Console Output</a></p>
+                """,
+                to: "${MAIL_RECIPIENTS}",
+                mimeType: 'text/html'
+            )
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
